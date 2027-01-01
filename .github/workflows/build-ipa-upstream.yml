@@ -1,0 +1,116 @@
+name: Build IPA from upstream (private in, private out)
+# Same as build-ipa-draft.yml, but builds a pinned seedds/nxnative commit, without the iPhone 12 patches (A17 Pro / M1 or later).
+# Public repo, private data. The game comes from a DRAFT release and the IPA goes back to a DRAFT release; drafts are visible only
+# to the repo owner. Nothing about the game is printed to this (public) run log: no file names, no build output. The full build log
+# is uploaded to the draft release instead. No artifacts, no caches (both would be readable by others on a public repo).
+# Only the repo owner can start it (workflow_dispatch + the owner check), and prod.keys is a repository secret.
+on:
+  workflow_dispatch:
+    inputs:
+      game_release:
+        description: "Name of the draft release holding the game, a neutral name like in-1 (it shows in the public log). Split pieces NAME.partNN are joined per file"
+        type: string
+      env_lines:
+        description: "Diagnostic switches, KEY=VALUE separated by semicolons (baked into the app)"
+        type: string
+        default: ""
+      out_name:
+        description: "Name of the draft release for the IPA pieces and build log, a neutral name (it shows in the public log)"
+        type: string
+        default: out-1
+      source_sha:
+        description: "seedds/nxnative commit to build"
+        type: string
+        default: 1e33142ff576c3259f2fead9ecc98e4d6c92eee1
+permissions:
+  contents: write
+jobs:
+  ipa:
+    if: github.actor == github.repository_owner
+    runs-on: xcode-27
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          df -h / | tail -1
+          brew install xcodegen zstd glslang >/dev/null
+          brew install --cask dotnet-sdk >/dev/null
+          xcodebuild -downloadComponent MetalToolchain >/dev/null
+          python3 -m pip install -q --break-system-packages lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"
+      - name: Fetch keys and game (quiet)
+        env:
+          PROD_KEYS_B64: ${{ secrets.PROD_KEYS_B64 }}
+          GH_TOKEN: ${{ github.token }}
+          GAME_RELEASE: ${{ inputs.game_release }}
+        run: |
+          test -n "$PROD_KEYS_B64" && test -n "$GAME_RELEASE"
+          umask 077
+          echo "$PROD_KEYS_B64" | base64 -d > "$RUNNER_TEMP/prod.keys"
+          mkdir -p "$RUNNER_TEMP/game"
+          rid=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[]|select(.draft and .name==\"$GAME_RELEASE\")|.id" | head -1)
+          test -n "$rid" || { echo "no draft release with that name"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/$rid/assets" --paginate --jq '.[]|"\(.id) \(.name)"' | while read -r id name; do
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/game/$name"
+          done
+          # join NAME.part00, NAME.part01, … into NAME, separately for every split file
+          for p0 in "$RUNNER_TEMP"/game/*.part00; do
+            [ -e "$p0" ] || continue
+            base="${p0%.part00}"; cat "$base".part[0-9][0-9] > "$base"; rm -f "$base".part[0-9][0-9]
+          done
+          # release asset names cannot keep [ ]: NAME_<16-hex title ID>_<version>.nsp becomes "NAME [ID][version].nsp" for a dump without a ticket
+          for n in "$RUNNER_TEMP"/game/*_????????????????_*.nsp; do
+            [ -e "$n" ] || continue
+            b=$(basename "$n" .nsp); id=$(echo "$b" | grep -oE '[0-9A-Fa-f]{16}' | head -1); [ -n "$id" ] || continue
+            mv "$n" "$RUNNER_TEMP/game/${b%%_*} [$id][${b##*_}].nsp"
+          done
+          echo "game files: $(ls "$RUNNER_TEMP/game" | wc -l), $(du -sh "$RUNNER_TEMP/game" | cut -f1)"
+      - name: Pack (output goes to the private build log only)
+        env:
+          ENV_LINES: ${{ inputs.env_lines }}
+        run: |
+          EXTRA=()
+          if [ -n "$ENV_LINES" ]; then echo "$ENV_LINES" | tr ';' '\n' > "$RUNNER_TEMP/env.txt"; EXTRA=(--env-file "$RUNNER_TEMP/env.txt"); fi
+          set +e
+          python3 scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/game" -k "$RUNNER_TEMP/prod.keys" --gpu none --progress lines "${EXTRA[@]}" > "$RUNNER_TEMP/pack.log" 2>&1
+          rc=$?
+          set -e
+          rm -f "$RUNNER_TEMP/prod.keys"
+          echo "pack exit code $rc; IPAs: $(find . "$RUNNER_TEMP" -name '*.ipa' -not -path '*/node_modules/*' 2>/dev/null | wc -l)"
+          echo "$rc" > "$RUNNER_TEMP/pack.rc"
+      - name: IPA pieces + build log to the draft release (quiet)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_NAME: ${{ inputs.out_name }}
+        run: |
+          rid=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[]|select(.draft and .name==\"$OUT_NAME\")|.id" | head -1)
+          if [ -z "$rid" ]; then rid=$(gh api "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$OUT_NAME-tag" -f name="$OUT_NAME" -F draft=true --jq .id); fi
+          test -n "$rid"
+          up() {   # upload one file to the draft, printing nothing about it
+            # -T streams the file from disk (--data-binary @file loads all of it into memory: "out of memory" on 1.9 GB pieces)
+            curl -sS --fail --retry 3 --retry-all-errors -o /dev/null -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              -T "$1" "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$2"
+          }
+          mkdir -p "$RUNNER_TEMP/out"; n=0
+          while IFS= read -r -d '' f; do
+            b=$(basename "$f" .ipa | tr -c 'A-Za-z0-9._-' '_' | sed 's/_*$//')
+            python3 -c 'import sys; exec("f=open(sys.argv[1],\"rb\")\ni=0\nwhile True:\n c=f.read(int(sys.argv[3]))\n if not c: break\n open(\"%s%02d\"%(sys.argv[2],i),\"wb\").write(c)\n i+=1")' "$f" "$RUNNER_TEMP/out/$b.ipa.part" 1992294400
+            for p in "$RUNNER_TEMP/out/$b.ipa.part"*; do up "$p" "$(basename "$p")"; n=$((n+1)); done
+            shasum -a 256 "$f" | awk '{print $1}' > "$RUNNER_TEMP/out/$b.ipa.sha256"; up "$RUNNER_TEMP/out/$b.ipa.sha256" "$b.ipa.sha256"
+          done < <(find . "$RUNNER_TEMP" -name '*.ipa' -not -path "$RUNNER_TEMP/out/*" -print0 2>/dev/null)
+          if [ -f "$RUNNER_TEMP/pack.log" ]; then gzip -c "$RUNNER_TEMP/pack.log" > "$RUNNER_TEMP/out/pack.log.gz"; up "$RUNNER_TEMP/out/pack.log.gz" "pack-${GITHUB_RUN_ID}.log.gz"; fi
+          echo "uploaded $n IPA piece(s) to the draft"
+          rc=$(cat "$RUNNER_TEMP/pack.rc" 2>/dev/null || echo 1); exit "$rc"
+      - name: Wipe game data from the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/game" "$RUNNER_TEMP/out" "$RUNNER_TEMP/prod.keys" "$RUNNER_TEMP/pack.log" out
